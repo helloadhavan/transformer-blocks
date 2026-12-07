@@ -52,3 +52,4 @@ class MultiHeadAttention(nn.Module):
         attn_output = attn_output.view(batch_size, seq_len, d_model)
 
         return self.linear(attn_output)
+

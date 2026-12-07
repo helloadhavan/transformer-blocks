@@ -11,6 +11,7 @@ attention_blocks = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(attention_blocks)
 
 SingleAttentionHead = attention_blocks.SingleAttentionHead
+MultiHeadAttention = attention_blocks.MultiHeadAttention
 
 D_MODEL = 8
 D_K = 4
@@ -52,6 +53,78 @@ def test_gradients_flow():
 
     assert x.grad is not None
     assert head.w_q.weight.grad is not None
+
+
+MHA_D_MODEL = 8
+MHA_HEADS = 2
+
+
+def make_mha(dropout=0.0):
+    torch.manual_seed(0)
+    return MultiHeadAttention(MHA_D_MODEL, MHA_HEADS, dropout=dropout).eval()
+
+
+def test_mha_output_shape():
+    mha = make_mha()
+    x = torch.randn(2, 5, MHA_D_MODEL)  # (batch, seq_len, d_model)
+    out = mha(x)
+    assert out.shape == (2, 5, MHA_D_MODEL), out.shape
+
+
+def test_mha_causal_mask_preserves_prefix():
+    mha = make_mha()
+    x = torch.randn(2, 6, MHA_D_MODEL)
+
+    full = mha(x, is_causal=True)
+    prefix = mha(x[:, :3], is_causal=True)
+
+    # A causal MHA must not let later tokens change earlier outputs.
+    torch.testing.assert_close(full[:, :3], prefix)
+
+
+def test_mha_dropout_is_noop_in_eval_mode():
+    mha = make_mha(dropout=0.5)
+    x = torch.randn(2, 5, MHA_D_MODEL)
+    torch.testing.assert_close(mha(x), mha(x))
+
+
+def test_mha_gradients_flow():
+    mha = make_mha().train()
+    x = torch.randn(2, 5, MHA_D_MODEL, requires_grad=True)
+    mha(x).sum().backward()
+
+    assert x.grad is not None
+    assert mha.qkv.weight.grad is not None
+    assert mha.linear.weight.grad is not None
+
+
+def test_mha_matches_manual_attention():
+    mha = make_mha()
+    x = torch.randn(3, 5, MHA_D_MODEL)
+
+    with torch.no_grad():
+        out = mha(x)
+
+        # Rebuild the same computation by hand: split into heads, split q/k/v,
+        # scale by 1/sqrt(d_k), softmax, mix values, then merge heads.
+        qkv = mha.qkv(x).view(3, 5, MHA_HEADS, 3 * mha.d_k).permute(2, 0, 1, 3)
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        scores = q @ k.transpose(-2, -1) / mha.d_k ** 0.5
+        weights = scores.softmax(dim=-1)
+
+        expected = (weights @ v).permute(1, 2, 0, 3).reshape(3, 5, MHA_D_MODEL)
+        expected = mha.linear(expected)
+
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_mha_rejects_indivisible_d_model():
+    try:
+        MultiHeadAttention(d_model=10, num_heads=3)
+    except AssertionError:
+        return
+    raise AssertionError("expected AssertionError when d_model % num_heads != 0")
 
 
 if __name__ == "__main__":
